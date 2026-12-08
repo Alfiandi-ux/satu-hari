@@ -6,6 +6,13 @@ dist/
 *.apk
 local.properties
 
+# Rahasia signing (jangan pernah di-commit)
+android/release.keystore
+android/keystore.properties
+android/*.jks
+android/*.keystore
+*.p12
+
 # Berkas sistem
 .DS_Store
 .codegraph/

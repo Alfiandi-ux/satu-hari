@@ -23,6 +23,13 @@
     return new Date(y, (m || 1) - 1, d || 1);
   }
 
+  function isValidDateKey(key) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(key))) return false;
+    const [y, m, d] = key.split('-').map(Number);
+    const date = new Date(y, m - 1, d);
+    return date.getFullYear() === y && date.getMonth() === m - 1 && date.getDate() === d;
+  }
+
   function addDays(date, delta) {
     const d = new Date(date);
     d.setDate(d.getDate() + delta);
@@ -83,11 +90,14 @@
   /* ------------------------------ penyimpanan ------------------------------ */
 
   const DB_NAME = 'satu-hari';
-  const DB_VERSION = 1;
+  const DB_VERSION = 2;
   const STORE_ENTRIES = 'entries';
   const STORE_PHOTOS = 'photos';
+  const STORE_THUMBS = 'thumbs';
   let dbPromise = null;
   let entries = new Map();
+  const thumbs = new Map();
+  const thumbLoads = new Map();
 
   /* state aplikasi */
   let activeDate = null;
@@ -95,6 +105,7 @@
   let viewMonth = new Date();
   viewMonth.setDate(1);
   viewMonth.setHours(0, 0, 0, 0);
+  let mainDate = getTodayKey();
   let mainTimer = null;
   let detailTimer = null;
   let detailPhotoUrl = null;
@@ -102,6 +113,17 @@
   let photoTarget = null;
   let installEvent = null;
   let lastTodayKey = getTodayKey();
+  let dataVersion = 0;
+  let statsCache = null;
+  let statsCacheVersion = -1;
+  let todayRenderToken = 0;
+  let weekRenderToken = 0;
+  let calendarRenderToken = 0;
+  let archiveRenderToken = 0;
+  let archiveObserver = null;
+  let searchTimer = null;
+  const APP_VERSION = '1.1.0';
+  const isAndroidApp = Boolean(window.SatuHariAndroid);
 
   function openDB() {
     if (dbPromise) return dbPromise;
@@ -111,7 +133,7 @@
         return;
       }
       const req = indexedDB.open(DB_NAME, DB_VERSION);
-      req.onupgradeneeded = () => {
+      req.onupgradeneeded = (event) => {
         const db = req.result;
         if (!db.objectStoreNames.contains(STORE_ENTRIES)) {
           db.createObjectStore(STORE_ENTRIES, { keyPath: 'date' });
@@ -119,9 +141,38 @@
         if (!db.objectStoreNames.contains(STORE_PHOTOS)) {
           db.createObjectStore(STORE_PHOTOS, { keyPath: 'date' });
         }
+        if (!db.objectStoreNames.contains(STORE_THUMBS)) {
+          db.createObjectStore(STORE_THUMBS, { keyPath: 'date' });
+          // Versi lama menyimpan thumbnail di dalam record entries.
+          if (event.oldVersion > 0 && db.objectStoreNames.contains(STORE_ENTRIES)) {
+            const tx = req.transaction;
+            const oldEntries = tx.objectStore(STORE_ENTRIES);
+            const thumbStore = tx.objectStore(STORE_THUMBS);
+            oldEntries.openCursor().onsuccess = (cursorEvent) => {
+              const cursor = cursorEvent.target.result;
+              if (!cursor) return;
+              const record = cursor.value;
+              if (record && record.date && record.thumb) {
+                thumbStore.put({ date: record.date, thumb: record.thumb });
+                const clean = { ...record };
+                delete clean.thumb;
+                cursor.update(clean);
+              }
+              cursor.continue();
+            };
+          }
+        }
       };
-      req.onsuccess = () => resolve(req.result);
+      req.onsuccess = () => {
+        const db = req.result;
+        db.onversionchange = () => {
+          db.close();
+          dbPromise = null;
+        };
+        resolve(db);
+      };
       req.onerror = () => reject(req.error || new Error('Gagal membuka penyimpanan'));
+      req.onblocked = () => reject(new Error('Penyimpanan sedang dipakai tab lain'));
     });
     return dbPromise;
   }
@@ -174,6 +225,86 @@
       tx.onerror = () => reject(tx.error);
       tx.onabort = () => reject(tx.error);
     });
+  }
+
+  async function dbGetAllKeys(store) {
+    const db = await openDB();
+    return requestResult(db.transaction(store, 'readonly').objectStore(store).getAllKeys());
+  }
+
+  // Satu transaksi untuk entries + photos + thumbs supaya impor tidak setengah jalan.
+  async function dbApply({ putEntries = [], putPhotos = [], deletePhotos = [], putThumbs = [], deleteThumbs = [] }) {
+    const db = await openDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction([STORE_ENTRIES, STORE_PHOTOS, STORE_THUMBS], 'readwrite');
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error || new Error('Transaksi penyimpanan dibatalkan'));
+      const entryStore = tx.objectStore(STORE_ENTRIES);
+      const photoStore = tx.objectStore(STORE_PHOTOS);
+      const thumbStore = tx.objectStore(STORE_THUMBS);
+      for (const entry of putEntries) entryStore.put(entry);
+      for (const item of putPhotos) photoStore.put(item);
+      for (const date of deletePhotos) photoStore.delete(date);
+      for (const item of putThumbs) thumbStore.put(item);
+      for (const date of deleteThumbs) thumbStore.delete(date);
+    });
+  }
+
+  function cachedThumb(date) {
+    return thumbs.get(date) || null;
+  }
+
+  async function getThumb(date) {
+    if (!date) return null;
+    if (thumbs.has(date)) return thumbs.get(date);
+    if (thumbLoads.has(date)) return thumbLoads.get(date);
+    const loading = dbGet(STORE_THUMBS, date)
+      .then((record) => {
+        let value = record && typeof record.thumb === 'string' ? record.thumb : null;
+        const entry = entries.get(date);
+        if (value && (!entry || !entry.hasPhoto)) value = null;
+        if (value) thumbs.set(date, value);
+        else thumbs.delete(date);
+        return value;
+      })
+      .catch(() => null)
+      .then((value) => {
+        thumbLoads.delete(date);
+        return value;
+      });
+    thumbLoads.set(date, loading);
+    return loading;
+  }
+
+  async function saveThumb(date, thumb) {
+    thumbs.set(date, thumb);
+    await dbPut(STORE_THUMBS, { date, thumb });
+  }
+
+  function forgetThumb(date) {
+    thumbs.delete(date);
+    thumbLoads.delete(date);
+  }
+
+  async function cleanupOrphans() {
+    try {
+      const [entryList, photoKeys, thumbKeys] = await Promise.all([
+        dbGetAll(STORE_ENTRIES),
+        dbGetAllKeys(STORE_PHOTOS),
+        dbGetAllKeys(STORE_THUMBS)
+      ]);
+      const keep = new Set(
+        entryList.filter((entry) => entry && entry.date && entry.hasPhoto).map((entry) => entry.date)
+      );
+      const deletePhotos = photoKeys.filter((key) => !keep.has(key));
+      const deleteThumbs = thumbKeys.filter((key) => !keep.has(key));
+      if (!deletePhotos.length && !deleteThumbs.length) return;
+      await dbApply({ deletePhotos, deleteThumbs });
+      deleteThumbs.forEach(forgetThumb);
+    } catch (err) {
+      console.warn('Pembersihan data yatim dilewati', err);
+    }
   }
 
   async function loadEntries() {
@@ -364,31 +495,42 @@
       date,
       sentence: '',
       hasPhoto: false,
-      thumb: null,
       createdAt: now,
       updatedAt: now
     };
     const next = { ...cur, ...patch, date, updatedAt: now };
     next.sentence = String(next.sentence || '').slice(0, 160);
     next.hasPhoto = Boolean(next.hasPhoto);
-    next.thumb = next.hasPhoto ? next.thumb || null : null;
+    delete next.thumb;
 
     const isEmpty = !next.hasPhoto && !next.sentence.trim();
     if (isEmpty) {
       entries.delete(date);
-      await Promise.all([dbDelete(STORE_ENTRIES, date), dbDelete(STORE_PHOTOS, date)]);
+      forgetThumb(date);
+      clearDraftForDate(date);
+      await Promise.all([
+        dbDelete(STORE_ENTRIES, date),
+        dbDelete(STORE_PHOTOS, date),
+        dbDelete(STORE_THUMBS, date)
+      ]);
     } else {
       entries.set(date, next);
       await dbPut(STORE_ENTRIES, next);
+      if (!next.hasPhoto) {
+        forgetThumb(date);
+        await Promise.all([dbDelete(STORE_PHOTOS, date), dbDelete(STORE_THUMBS, date)]);
+      }
     }
+    dataVersion += 1;
     requestPersist();
-    renderAll();
+    refreshAfterSave();
   }
 
   async function setPhotoForDate(date, file, { focusSentence = false } = {}) {
     const { blob, thumb } = await processImage(file);
     await dbPut(STORE_PHOTOS, { date, blob });
-    await patchEntry(date, { hasPhoto: true, thumb });
+    await saveThumb(date, thumb);
+    await patchEntry(date, { hasPhoto: true });
     if (activeDate === date && !$('#detailSheet').hidden) {
       await renderDetailPhoto();
     }
@@ -402,7 +544,7 @@
   }
 
   async function deleteEntry(date) {
-    const clearedMain = date === getTodayKey();
+    const clearedMain = date === mainDate;
     if (clearedMain) {
       if (mainTimer) { clearTimeout(mainTimer); mainTimer = null; }
       const mainInput = $('#sentenceInput');
@@ -419,13 +561,31 @@
       closeSheet($('#detailSheet'));
     }
     entries.delete(date);
-    await Promise.all([dbDelete(STORE_ENTRIES, date), dbDelete(STORE_PHOTOS, date)]);
-    renderAll();
+    forgetThumb(date);
+    clearDraftForDate(date);
+    await Promise.all([
+      dbDelete(STORE_ENTRIES, date),
+      dbDelete(STORE_PHOTOS, date),
+      dbDelete(STORE_THUMBS, date)
+    ]);
+    dataVersion += 1;
+    refreshAfterSave();
+  }
+
+  async function removePhoto(date) {
+    const entry = entries.get(date);
+    if (!entry || !entry.hasPhoto) return;
+    forgetThumb(date);
+    await Promise.all([dbDelete(STORE_PHOTOS, date), dbDelete(STORE_THUMBS, date)]);
+    await patchEntry(date, { hasPhoto: false });
+    if (activeDate === date && !$('#detailSheet').hidden) await renderDetailPhoto();
+    toast('Foto dihapus');
   }
 
   /* ------------------------------ hitungan ------------------------------ */
 
   function streakStats() {
+    if (statsCache && statsCacheVersion === dataVersion) return statsCache;
     const keys = Array.from(entries.keys()).sort();
     let longest = 0;
     let run = 0;
@@ -448,12 +608,15 @@
       current += 1;
       cursor = addDays(cursor, -1);
     }
-    return { current, longest };
+    statsCache = { current, longest };
+    statsCacheVersion = dataVersion;
+    return statsCache;
   }
 
   /* ------------------------------ render: hari ini ------------------------------ */
 
-  function renderToday() {
+  async function renderToday() {
+    const token = ++todayRenderToken;
     const key = getTodayKey();
     const d = parseKey(key);
     const dateEl = $('#todayDate');
@@ -462,14 +625,20 @@
     if (doyEl) doyEl.textContent = `hari ke-${dayOfYear(key)}`;
 
     const entry = entries.get(key);
+    const hasPhoto = Boolean(entry && entry.hasPhoto);
+    let thumb = hasPhoto ? cachedThumb(key) : null;
+    if (hasPhoto && !thumb) thumb = await getThumb(key);
+    if (token !== todayRenderToken) return;
+
+    const current = entries.get(key);
+    const showPhoto = Boolean(current && current.hasPhoto && thumb);
     const img = $('#photoImg');
     const empty = $('#photoEmpty');
     const tools = $('#photoTools');
-    const hasPhoto = Boolean(entry && entry.hasPhoto && entry.thumb);
 
     if (img && empty && tools) {
-      if (hasPhoto) {
-        if (img.getAttribute('src') !== entry.thumb) img.src = entry.thumb;
+      if (showPhoto) {
+        if (img.getAttribute('src') !== thumb) img.src = thumb;
         img.hidden = false;
         empty.hidden = true;
         tools.hidden = false;
@@ -483,7 +652,8 @@
 
     const input = $('#sentenceInput');
     if (input && document.activeElement !== input) {
-      const val = entry ? entry.sentence || '' : '';
+      mainDate = key;
+      const val = current ? current.sentence || '' : '';
       if (input.value !== val) {
         input.value = val;
         autosize(input);
@@ -499,14 +669,27 @@
     if (input && count) count.textContent = `${input.value.length}/160`;
   }
 
-  function renderWeek() {
+  async function renderWeek() {
     const grid = $('#weekGrid');
     if (!grid) return;
-    grid.innerHTML = '';
+    const token = ++weekRenderToken;
     const today = startOfDay(new Date());
+    const days = [];
     for (let i = 6; i >= 0; i -= 1) {
       const d = addDays(today, -i);
-      const key = dateKey(d);
+      days.push({ d, key: dateKey(d) });
+    }
+    const loaded = await Promise.all(days.map((day) => {
+      const entry = entries.get(day.key);
+      if (!entry || !entry.hasPhoto) return null;
+      return cachedThumb(day.key) || getThumb(day.key);
+    }));
+    if (token !== weekRenderToken) return;
+
+    grid.innerHTML = '';
+    days.forEach((day, index) => {
+      const d = day.d;
+      const key = day.key;
       const entry = entries.get(key);
       const btn = document.createElement('button');
       btn.type = 'button';
@@ -517,9 +700,10 @@
 
       const thumb = document.createElement('span');
       thumb.className = 'mini-thumb';
-      if (entry && entry.thumb) {
+      const image = loaded[index] || (entry && entry.hasPhoto ? cachedThumb(key) : null);
+      if (image) {
         const im = document.createElement('img');
-        im.src = entry.thumb;
+        im.src = image;
         im.alt = '';
         thumb.append(im);
       } else {
@@ -536,7 +720,7 @@
       btn.append(thumb, label);
       btn.addEventListener('click', () => openDetail(key));
       grid.append(btn);
-    }
+    });
   }
 
   function renderStreak() {
@@ -555,7 +739,7 @@
 
   /* ------------------------------ render: kalender ------------------------------ */
 
-  function renderCalendar() {
+  async function renderCalendar() {
     const title = $('#calTitle');
     const grid = $('#calGrid');
     if (!title || !grid) return;
@@ -578,6 +762,12 @@
     });
     if ($('#statMonth')) $('#statMonth').textContent = String(monthCount);
     if ($('#statTotal')) $('#statTotal').textContent = String(entries.size);
+    const monthLabel = $('#statMonthLabel');
+    if (monthLabel) {
+      monthLabel.textContent = (year === today.getFullYear() && month === today.getMonth())
+        ? 'Bulan ini'
+        : MONTHS[month];
+    }
     const hint = $('#calHint');
     if (hint) {
       hint.textContent = entries.size
@@ -585,7 +775,9 @@
         : 'Belum ada catatan. Ketuk tanggal hari ini untuk memulai.';
     }
 
+    const token = ++calendarRenderToken;
     grid.innerHTML = '';
+    const pendingThumbs = [];
     const first = new Date(year, month, 1);
     const offset = (first.getDay() + 6) % 7;
     for (let i = 0; i < offset; i += 1) {
@@ -618,9 +810,14 @@
       }
       if (entry) {
         btn.classList.add('has-entry');
-        if (entry.thumb) {
-          btn.classList.add('thumb');
-          btn.style.backgroundImage = `url("${entry.thumb}")`;
+        if (entry.hasPhoto) {
+          const thumb = cachedThumb(key);
+          if (thumb) {
+            btn.classList.add('thumb');
+            btn.style.backgroundImage = `url("${thumb}")`;
+          } else {
+            pendingThumbs.push({ btn, key });
+          }
         }
       }
 
@@ -631,13 +828,70 @@
       btn.addEventListener('click', () => openDetail(key));
       grid.append(btn);
     }
+
+    pendingThumbs.forEach(({ btn, key }) => {
+      getThumb(key).then((thumb) => {
+        if (!thumb || token !== calendarRenderToken || !btn.isConnected) return;
+        btn.classList.add('thumb');
+        btn.style.backgroundImage = `url("${thumb}")`;
+      });
+    });
   }
 
   /* ------------------------------ render: arsip ------------------------------ */
 
+  function applyArchiveThumb(row, date, thumb) {
+    if (!thumb || !row.isConnected || row.dataset.thumbDate !== date) return;
+    const old = row.querySelector('.entry-thumb');
+    const img = document.createElement('img');
+    img.className = 'entry-thumb';
+    img.src = thumb;
+    img.alt = '';
+    if (old) old.replaceWith(img);
+    else row.prepend(img);
+  }
+
+  function ensureArchiveObserver() {
+    if (archiveObserver) return archiveObserver;
+    if (!('IntersectionObserver' in window)) return null;
+    archiveObserver = new IntersectionObserver((items) => {
+      for (const item of items) {
+        if (!item.isIntersecting) continue;
+        const row = item.target;
+        archiveObserver.unobserve(row);
+        if (typeof row._thumbLoader === 'function') row._thumbLoader();
+      }
+    }, { rootMargin: '320px 0px' });
+    return archiveObserver;
+  }
+
+  function attachArchiveThumb(row, date, token) {
+    row.dataset.thumbDate = date;
+    const cached = cachedThumb(date);
+    if (cached) {
+      applyArchiveThumb(row, date, cached);
+      return;
+    }
+    const loader = () => {
+      getThumb(date).then((thumb) => {
+        if (token !== archiveRenderToken) return;
+        applyArchiveThumb(row, date, thumb);
+      });
+    };
+    row._thumbLoader = loader;
+    const observer = ensureArchiveObserver();
+    if (observer) observer.observe(row);
+    else loader();
+  }
+
   function renderArchive() {
     const wrap = $('#archiveList');
     if (!wrap) return;
+    const token = ++archiveRenderToken;
+    if (archiveObserver) {
+      archiveObserver.disconnect();
+      archiveObserver = null;
+    }
     const query = ($('#searchInput')?.value || '').trim().toLowerCase();
     const list = Array.from(entries.values())
       .filter((e) => !query || String(e.sentence || '').toLowerCase().includes(query))
@@ -683,12 +937,12 @@
       row.className = 'entry-row';
       row.dataset.date = entry.date;
 
-      if (entry.thumb) {
-        const img = document.createElement('img');
-        img.className = 'entry-thumb';
-        img.src = entry.thumb;
-        img.alt = '';
-        row.append(img);
+      if (entry.hasPhoto) {
+        const ph = document.createElement('span');
+        ph.className = 'entry-thumb';
+        ph.setAttribute('aria-hidden', 'true');
+        row.append(ph);
+        attachArchiveThumb(row, entry.date, token);
       } else {
         const ph = document.createElement('span');
         ph.className = 'entry-thumb';
@@ -727,9 +981,20 @@
     renderToday();
     renderWeek();
     renderStreak();
-    renderCalendar();
-    renderArchive();
+    if (currentView === 'calendar') renderCalendar();
+    if (currentView === 'archive') renderArchive();
     if (activeDate && !$('#detailSheet').hidden) renderDetailMeta();
+  }
+
+  // Perubahan kecil (mengetik/foto) tidak perlu membangun ulang semua view.
+  function refreshAfterSave() {
+    renderToday();
+    renderWeek();
+    renderStreak();
+    const detailOpen = Boolean(activeDate && !$('#detailSheet').hidden);
+    if (currentView === 'calendar' && !detailOpen) renderCalendar();
+    if (currentView === 'archive' && !detailOpen) renderArchive();
+    if (detailOpen) renderDetailMeta();
   }
 
   /* ------------------------------ sheet & detail ------------------------------ */
@@ -755,7 +1020,10 @@
   }
 
   function closeDetail() {
-    flushDetailSave();
+    flushDetailSave().then(() => {
+      if (currentView === 'calendar') renderCalendar();
+      else if (currentView === 'archive') renderArchive();
+    });
     closeSheet($('#detailSheet'));
   }
 
@@ -772,6 +1040,7 @@
 
   async function openDetail(key) {
     if (!key || key > getTodayKey()) return;
+    if (activeDate && activeDate !== key) await flushDetailSave();
     await flushMainSave();
     activeDate = key;
     const sheet = $('#detailSheet');
@@ -807,6 +1076,8 @@
 
     const delBtn = $('#detailDeleteBtn');
     if (delBtn) delBtn.hidden = !entry;
+    const removeBtn = $('#detailRemovePhotoBtn');
+    if (removeBtn) removeBtn.hidden = !(entry && entry.hasPhoto);
     const shareBtn = $('#detailShareBtn');
     if (shareBtn) shareBtn.disabled = !entry;
     const photoLabel = $('#detailPhotoBtn span');
@@ -826,17 +1097,25 @@
       detailPhotoUrl = null;
     }
 
-    if (entry && entry.hasPhoto && entry.thumb) {
-      if (empty) empty.hidden = true;
+    if (entry && entry.hasPhoto) {
+      const thumb = cachedThumb(date) || await getThumb(date);
+      if (token !== detailPhotoToken || activeDate !== date) return;
+      if (empty) empty.hidden = Boolean(thumb);
       if (img) {
-        img.hidden = false;
-        if (img.getAttribute('src') !== entry.thumb) img.src = entry.thumb;
+        if (thumb) {
+          img.hidden = false;
+          if (img.getAttribute('src') !== thumb) img.src = thumb;
+        } else {
+          img.hidden = true;
+          img.removeAttribute('src');
+        }
       }
       try {
         const rec = await dbGet(STORE_PHOTOS, date);
         if (token !== detailPhotoToken || activeDate !== date) return;
         if (rec && rec.blob) {
           detailPhotoUrl = URL.createObjectURL(rec.blob);
+          if (empty) empty.hidden = true;
           if (img) img.src = detailPhotoUrl;
         }
       } catch (_) { /* pakai thumbnail */ }
@@ -937,7 +1216,10 @@
           try { img = await loadImageElement(url); } finally { setTimeout(() => URL.revokeObjectURL(url), 1500); }
         }
       }
-      if (!img && entry && entry.thumb) img = await loadImageElement(entry.thumb);
+      if (!img && entry && entry.hasPhoto) {
+        const thumb = cachedThumb(date) || await getThumb(date);
+        if (thumb) img = await loadImageElement(thumb);
+      }
     } catch (_) { img = null; }
 
     if (img) {
@@ -1098,18 +1380,25 @@
     try {
       const list = Array.from(entries.values()).sort((a, b) => a.date.localeCompare(b.date));
       const photos = {};
+      const exported = [];
       for (const entry of list) {
-        if (!entry.hasPhoto) continue;
-        try {
-          const rec = await dbGet(STORE_PHOTOS, entry.date);
-          if (rec && rec.blob) photos[entry.date] = await blobToDataURL(rec.blob);
-        } catch (_) { /* lewati foto yang rusak */ }
+        const copy = { ...entry };
+        if (entry.hasPhoto) {
+          const thumb = cachedThumb(entry.date) || await getThumb(entry.date);
+          if (thumb) copy.thumb = thumb;
+          try {
+            const rec = await dbGet(STORE_PHOTOS, entry.date);
+            if (rec && rec.blob) photos[entry.date] = await blobToDataURL(rec.blob);
+          } catch (_) { /* lewati foto yang rusak */ }
+          copy.hasPhoto = Boolean(copy.thumb || photos[entry.date]);
+        }
+        exported.push(copy);
       }
       const payload = {
         app: 'satu-hari',
         version: 1,
         exportedAt: new Date().toISOString(),
-        entries: list,
+        entries: exported,
         photos
       };
       const blob = new Blob([JSON.stringify(payload)], { type: 'application/json' });
@@ -1124,46 +1413,96 @@
   }
 
   async function importData(file) {
-    toast('Mengimpor cadangan…', 8000);
+    toast('Membaca cadangan…', 8000);
     try {
       const data = JSON.parse(await file.text());
       if (!data || !Array.isArray(data.entries)) throw new Error('Format tidak dikenal');
-      let count = 0;
+      if (data.app && data.app !== 'satu-hari') throw new Error('Bukan cadangan Satu Hari');
+
+      const todayKey = getTodayKey();
+      const seen = new Set();
+      const items = [];
+      let skipped = 0;
+
       for (const raw of data.entries) {
-        if (!raw || typeof raw.date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(raw.date)) continue;
-        if (raw.date > getTodayKey()) continue;
+        if (!raw || typeof raw.date !== 'string' || !isValidDateKey(raw.date) || raw.date > todayKey) {
+          skipped += 1;
+          continue;
+        }
+        if (seen.has(raw.date)) {
+          skipped += 1;
+          continue;
+        }
+        seen.add(raw.date);
+
+        const sentence = String(raw.sentence || '').slice(0, 160);
         let thumb = typeof raw.thumb === 'string' && raw.thumb.startsWith('data:image/') ? raw.thumb : null;
-        let blob = null;
+        const extraThumb = data.thumbs && data.thumbs[raw.date];
+        if (!thumb && typeof extraThumb === 'string' && extraThumb.startsWith('data:image/')) thumb = extraThumb;
+
         const photoData = data.photos && data.photos[raw.date];
-        if (raw.hasPhoto && typeof photoData === 'string' && photoData.startsWith('data:image/')) {
+        let blob = null;
+        if (typeof photoData === 'string' && photoData.startsWith('data:image/')) {
           try { blob = await (await fetch(photoData)).blob(); } catch (_) { blob = null; }
           if (blob && !thumb) {
             try {
               const processed = await processImage(blob);
               thumb = processed.thumb;
               blob = processed.blob;
-            } catch (_) { /* tanpa thumbnail */ }
+            } catch (_) { /* simpan blob asli tanpa thumbnail */ }
           }
         }
-        const entry = {
-          date: raw.date,
-          sentence: String(raw.sentence || '').slice(0, 160),
-          hasPhoto: Boolean(blob || thumb),
-          thumb,
-          createdAt: Number(raw.createdAt) || Date.now(),
-          updatedAt: Number(raw.updatedAt) || Date.now()
-        };
-        if (!entry.hasPhoto && !entry.sentence.trim()) continue;
-        if (blob) await dbPut(STORE_PHOTOS, { date: raw.date, blob });
-        await dbPut(STORE_ENTRIES, entry);
-        count += 1;
+
+        const hasPhoto = Boolean(blob || thumb);
+        if (!hasPhoto && !sentence.trim()) {
+          skipped += 1;
+          continue;
+        }
+        items.push({
+          entry: {
+            date: raw.date,
+            sentence,
+            hasPhoto,
+            createdAt: Number(raw.createdAt) || Date.now(),
+            updatedAt: Number(raw.updatedAt) || Date.now()
+          },
+          blob,
+          thumb: hasPhoto ? thumb : null
+        });
+      }
+
+      if (!items.length) {
+        toast('Tidak ada catatan valid di cadangan', 3200);
+        return;
+      }
+
+      const overwrite = items.filter((item) => entries.has(item.entry.date)).length;
+      const message = `Impor ${items.length} catatan${overwrite ? `, ${overwrite} tanggal ditimpa` : ''}?`;
+      if (!confirm(message)) {
+        toast('Impor dibatalkan');
+        return;
+      }
+
+      await dbApply({
+        putEntries: items.map((item) => item.entry),
+        putPhotos: items.filter((item) => item.blob).map((item) => ({ date: item.entry.date, blob: item.blob })),
+        deletePhotos: items.filter((item) => !item.blob).map((item) => item.entry.date),
+        putThumbs: items.filter((item) => item.thumb).map((item) => ({ date: item.entry.date, thumb: item.thumb })),
+        deleteThumbs: items.filter((item) => !item.thumb).map((item) => item.entry.date)
+      });
+
+      for (const item of items) {
+        if (item.thumb) thumbs.set(item.entry.date, item.thumb);
+        else forgetThumb(item.entry.date);
       }
       await loadEntries();
+      dataVersion += 1;
+      await cleanupOrphans();
       renderAll();
-      toast(`${count} catatan diimpor`);
+      toast(`${items.length} catatan diimpor${skipped ? `, ${skipped} dilewati` : ''}`, 3200);
     } catch (err) {
       console.error(err);
-      toast('File cadangan tidak valid');
+      toast(err && err.message ? err.message : 'File cadangan tidak valid', 3200);
     }
   }
 
@@ -1176,8 +1515,18 @@
     try {
       if (mainTimer) { clearTimeout(mainTimer); mainTimer = null; }
       if (detailTimer) { clearTimeout(detailTimer); detailTimer = null; }
-      await Promise.all([dbClear(STORE_ENTRIES), dbClear(STORE_PHOTOS)]);
+      await Promise.all([dbClear(STORE_ENTRIES), dbClear(STORE_PHOTOS), dbClear(STORE_THUMBS)]);
       entries.clear();
+      thumbs.clear();
+      thumbLoads.clear();
+      dataVersion += 1;
+      try { localStorage.removeItem(DRAFT_KEY); } catch (_) {}
+      const input = $('#sentenceInput');
+      if (input) {
+        input.value = '';
+        autosize(input);
+        updateMainCount();
+      }
       if (activeDate) {
         activeDate = null;
         closeSheet($('#detailSheet'));
@@ -1193,38 +1542,131 @@
 
   /* ------------------------------ simpan otomatis ------------------------------ */
 
-  function scheduleMainSave() {
-    if (mainTimer) clearTimeout(mainTimer);
-    setStatus($('#saveStatus'), 'saving');
-    mainTimer = setTimeout(() => { flushMainSave(); }, 450);
+  const DRAFT_KEY = 'satu-hari-draft';
+
+  function readDraft() {
+    try {
+      const raw = localStorage.getItem(DRAFT_KEY);
+      if (!raw) return null;
+      const draft = JSON.parse(raw);
+      if (!draft || typeof draft.date !== 'string' || !isValidDateKey(draft.date)) return null;
+      return {
+        date: draft.date,
+        sentence: String(draft.sentence || '').slice(0, 160),
+        updatedAt: Number(draft.updatedAt) || 0
+      };
+    } catch (_) {
+      return null;
+    }
   }
 
-  async function flushMainSave() {
+  function saveDraft(date, sentence) {
+    if (!date) return;
+    const value = String(sentence || '').replace(/[ \t]+$/, '').slice(0, 160);
+    const existing = readDraft();
+    const cur = entries.get(date);
+    if (cur && (cur.sentence || '') === value) {
+      if (!existing || existing.date === date) {
+        try { localStorage.removeItem(DRAFT_KEY); } catch (_) {}
+      }
+      return;
+    }
+    if (existing && existing.date === date && existing.sentence === value) return;
+    try {
+      localStorage.setItem(DRAFT_KEY, JSON.stringify({ date, sentence: value, updatedAt: Date.now() }));
+    } catch (_) { /* localStorage tidak tersedia */ }
+  }
+
+  function clearDraft(date, sentence) {
+    const draft = readDraft();
+    if (!draft) return;
+    if (draft.date === date && draft.sentence === String(sentence || '').replace(/[ \t]+$/, '').slice(0, 160)) {
+      try { localStorage.removeItem(DRAFT_KEY); } catch (_) {}
+    }
+  }
+
+  function clearDraftForDate(date) {
+    const draft = readDraft();
+    if (draft && draft.date === date) {
+      try { localStorage.removeItem(DRAFT_KEY); } catch (_) {}
+    }
+  }
+
+  function captureDraftFromInputs() {
+    const input = $('#sentenceInput');
+    if (input) saveDraft(mainDate, input.value);
+    const detailSheet = $('#detailSheet');
+    if (activeDate && detailSheet && !detailSheet.hidden) {
+      const ta = $('#detailSentence');
+      if (ta) saveDraft(activeDate, ta.value);
+    }
+  }
+
+  async function restoreDraft() {
+    const draft = readDraft();
+    if (!draft) return;
+    if (draft.date > getTodayKey()) {
+      try { localStorage.removeItem(DRAFT_KEY); } catch (_) {}
+      return;
+    }
+    const cur = entries.get(draft.date);
+    const curSentence = cur ? cur.sentence || '' : '';
+    const curUpdated = cur ? Number(cur.updatedAt) || 0 : 0;
+    if (draft.sentence === curSentence || (cur && curUpdated > draft.updatedAt)) {
+      try { localStorage.removeItem(DRAFT_KEY); } catch (_) {}
+      return;
+    }
+    await patchEntry(draft.date, { sentence: draft.sentence });
+    if (draft.date === mainDate) {
+      const input = $('#sentenceInput');
+      if (input && document.activeElement !== input) {
+        input.value = draft.sentence;
+        autosize(input);
+        updateMainCount();
+      }
+    }
+    try { localStorage.removeItem(DRAFT_KEY); } catch (_) {}
+    toast('Draft yang belum tersimpan dipulihkan', 3200);
+  }
+
+  function scheduleMainSave() {
+    if (mainTimer) clearTimeout(mainTimer);
+    const input = $('#sentenceInput');
+    if (input) saveDraft(mainDate, input.value);
+    setStatus($('#saveStatus'), 'saving');
+    mainTimer = setTimeout(() => { flushMainSave(mainDate); }, 450);
+  }
+
+  async function flushMainSave(date = mainDate) {
     if (mainTimer) {
       clearTimeout(mainTimer);
       mainTimer = null;
     }
     const input = $('#sentenceInput');
     if (!input) return;
-    const date = getTodayKey();
+    const targetDate = date || mainDate;
     const value = input.value.replace(/[ \t]+$/, '').slice(0, 160);
-    const cur = entries.get(date);
+    const cur = entries.get(targetDate);
     if ((cur ? cur.sentence || '' : '') === value) {
-      if (value) setStatus($('#saveStatus'), 'saved');
+      clearDraft(targetDate, value);
+      if (value && targetDate === mainDate) setStatus($('#saveStatus'), 'saved');
       return;
     }
     try {
-      await patchEntry(date, { sentence: value });
-      setStatus($('#saveStatus'), 'saved');
+      await patchEntry(targetDate, { sentence: value });
+      clearDraft(targetDate, value);
+      if (targetDate === mainDate) setStatus($('#saveStatus'), 'saved');
     } catch (err) {
       console.error(err);
       toast('Gagal menyimpan kalimat');
-      setStatus($('#saveStatus'), 'idle');
+      if (targetDate === mainDate) setStatus($('#saveStatus'), 'idle');
     }
   }
 
   function scheduleDetailSave() {
     if (detailTimer) clearTimeout(detailTimer);
+    const ta = $('#detailSentence');
+    if (activeDate && ta) saveDraft(activeDate, ta.value);
     setStatus($('#detailStatus'), 'saving');
     detailTimer = setTimeout(() => { flushDetailSave(); }, 450);
   }
@@ -1241,12 +1683,14 @@
     const value = ta.value.replace(/[ \t]+$/, '').slice(0, 160);
     const cur = entries.get(date);
     if ((cur ? cur.sentence || '' : '') === value) {
-      if (value) setStatus($('#detailStatus'), 'saved');
+      clearDraft(date, value);
+      if (value && activeDate === date) setStatus($('#detailStatus'), 'saved');
       return;
     }
     try {
       await patchEntry(date, { sentence: value });
-      setStatus($('#detailStatus'), 'saved');
+      clearDraft(date, value);
+      if (activeDate === date) setStatus($('#detailStatus'), 'saved');
     } catch (err) {
       console.error(err);
       toast('Gagal menyimpan kalimat');
@@ -1254,6 +1698,17 @@
   }
 
   /* ------------------------------ pengaturan ------------------------------ */
+
+  function applyVersionLabel() {
+    const el = $('#aboutVersion');
+    if (!el) return;
+    let version = APP_VERSION;
+    const bridge = window.SatuHariAndroid;
+    if (bridge && typeof bridge.version === 'function') {
+      try { version = bridge.version() || version; } catch (_) { /* pakai versi web */ }
+    }
+    el.textContent = `Satu Hari · v${version}`;
+  }
 
   async function updateStorageInfo() {
     const el = $('#storageInfo');
@@ -1312,14 +1767,19 @@
 
   /* ------------------------------ navigasi ------------------------------ */
 
-  function switchView(name) {
-    currentView = ['today', 'calendar', 'archive'].includes(name) ? name : 'today';
+  function switchView(name, { push = true } = {}) {
+    const next = ['today', 'calendar', 'archive'].includes(name) ? name : 'today';
+    const changed = next !== currentView;
+    currentView = next;
     $$('.view').forEach((view) => {
       view.hidden = view.id !== `view-${currentView}`;
     });
     $$('.tab').forEach((tab) => {
       tab.setAttribute('aria-selected', String(tab.dataset.view === currentView));
     });
+    if (changed && push && !isAndroidApp) {
+      try { history.pushState({ view: currentView }, ''); } catch (_) {}
+    }
     if (currentView === 'calendar') renderCalendar();
     if (currentView === 'archive') renderArchive();
     window.scrollTo(0, 0);
@@ -1327,18 +1787,51 @@
 
   function checkDayRollover() {
     const key = getTodayKey();
-    if (key !== lastTodayKey) {
-      lastTodayKey = key;
-      if (currentView === 'today' && activeDate === null) {
-        const input = $('#sentenceInput');
-        if (input) {
-          input.value = entries.get(key) ? entries.get(key).sentence || '' : '';
-          autosize(input);
-          updateMainCount();
-        }
+    if (key === lastTodayKey) return;
+    const oldDate = mainDate;
+    const input = $('#sentenceInput');
+    const oldValue = input ? input.value : null;
+    lastTodayKey = key;
+
+    if (oldValue !== null) saveDraft(oldDate, oldValue);
+    if (currentView === 'today' && activeDate === null) {
+      if (input) flushMainSave(oldDate);
+      mainDate = key;
+      if (input) {
+        input.value = entries.get(key) ? entries.get(key).sentence || '' : '';
+        autosize(input);
+        updateMainCount();
       }
-      renderAll();
+    } else {
+      mainDate = key;
     }
+    renderAll();
+  }
+
+  function installGlobalHandlers() {
+    window.SatuHariBack = () => {
+      const detail = $('#detailSheet');
+      if (detail && !detail.hidden) {
+        closeDetail();
+        return '1';
+      }
+      const settings = $('#settingsSheet');
+      if (settings && !settings.hidden) {
+        closeSheet(settings);
+        return '1';
+      }
+      if (currentView !== 'today') {
+        switchView('today', { push: false });
+        return '1';
+      }
+      return '0';
+    };
+    window.SatuHariFlush = () => {
+      captureDraftFromInputs();
+      flushMainSave();
+      flushDetailSave();
+      return '1';
+    };
   }
 
   function registerSW() {
@@ -1363,6 +1856,15 @@
     $('#cameraBtn')?.addEventListener('click', () => choosePhoto(getTodayKey(), 'camera'));
     $('#galleryBtn')?.addEventListener('click', () => choosePhoto(getTodayKey(), 'gallery'));
     $('#changePhotoBtn')?.addEventListener('click', () => choosePhoto(getTodayKey(), 'camera'));
+    $('#removePhotoBtn')?.addEventListener('click', async () => {
+      if (!confirm('Hapus foto hari ini? Kalimat tetap disimpan.')) return;
+      try {
+        await removePhoto(getTodayKey());
+      } catch (err) {
+        console.error(err);
+        toast('Gagal menghapus foto');
+      }
+    });
     $('#shareTodayBtn')?.addEventListener('click', () => shareDay(getTodayKey()));
     $('#photoImg')?.addEventListener('click', () => openDetail(getTodayKey()));
     $('#weekCalendarBtn')?.addEventListener('click', () => switchView('calendar'));
@@ -1422,6 +1924,17 @@
     $('#detailGalleryBtn')?.addEventListener('click', () => { if (activeDate) choosePhoto(activeDate, 'gallery'); });
     $('#detailAddPhoto')?.addEventListener('click', () => { if (activeDate) choosePhoto(activeDate, 'camera'); });
     $('#detailShareBtn')?.addEventListener('click', () => { if (activeDate) shareDay(activeDate); });
+    $('#detailRemovePhotoBtn')?.addEventListener('click', async () => {
+      if (!activeDate) return;
+      const date = activeDate;
+      if (!confirm(`Hapus foto ${mediumDate(date)}? Kalimat tetap disimpan.`)) return;
+      try {
+        await removePhoto(date);
+      } catch (err) {
+        console.error(err);
+        toast('Gagal menghapus foto');
+      }
+    });
     $('#detailDeleteBtn')?.addEventListener('click', async () => {
       if (!activeDate) return;
       const date = activeDate;
@@ -1447,7 +1960,13 @@
       renderCalendar();
     });
 
-    $('#searchInput')?.addEventListener('input', renderArchive);
+    $('#searchInput')?.addEventListener('input', () => {
+      if (searchTimer) clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => {
+        searchTimer = null;
+        renderArchive();
+      }, 120);
+    });
 
     $$('[data-theme-pref]').forEach((btn) => {
       btn.addEventListener('click', () => setThemePref(btn.dataset.themePref));
@@ -1470,6 +1989,7 @@
 
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) {
+        captureDraftFromInputs();
         flushMainSave();
         flushDetailSave();
       } else {
@@ -1478,8 +1998,15 @@
     });
 
     window.addEventListener('pagehide', () => {
+      captureDraftFromInputs();
       flushMainSave();
       flushDetailSave();
+    });
+
+    window.addEventListener('popstate', (event) => {
+      if (isAndroidApp) return;
+      const view = event.state && event.state.view ? event.state.view : 'today';
+      switchView(view, { push: false });
     });
 
     if (window.matchMedia) {
@@ -1509,15 +2036,27 @@
   async function init() {
     applyTheme();
     applyPhotoQualityUI();
+    applyVersionLabel();
+    installGlobalHandlers();
     bindEvents();
+    mainDate = getTodayKey();
     try {
       await loadEntries();
     } catch (err) {
       console.error(err);
       toast('Penyimpanan lokal tidak tersedia. Aplikasi tetap bisa dibuka.', 6000);
     }
+    try {
+      await restoreDraft();
+    } catch (err) {
+      console.warn('Draft tidak bisa dipulihkan', err);
+    }
+    await cleanupOrphans();
     renderAll();
     lastTodayKey = getTodayKey();
+    if (!isAndroidApp) {
+      try { history.replaceState({ view: currentView }, ''); } catch (_) {}
+    }
     setInterval(checkDayRollover, 30000);
     registerSW();
   }

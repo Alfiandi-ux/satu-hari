@@ -153,7 +153,7 @@ public class MainActivity extends Activity {
             try {
                 return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
             } catch (Exception e) {
-                return "1.0.0";
+                return "1.1.0";
             }
         }
 
@@ -407,13 +407,8 @@ public class MainActivity extends Activity {
             super.onBackPressed();
             return;
         }
-        // Di dalam lembar detail/pengaturan, tombol kembali menutup lembar lebih dulu.
-        String script = "(function(){"
-                + "var d=document.getElementById('detailSheet');"
-                + "var s=document.getElementById('settingsSheet');"
-                + "var open=(d&&!d.hidden)||(s&&!s.hidden);"
-                + "if(open){document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}));return '1';}"
-                + "return '0';})()";
+        // JS menangani lembar yang terbuka dan kembali ke "Hari ini" lebih dulu.
+        String script = "(function(){try{return (window.SatuHariBack&&window.SatuHariBack())||'0';}catch(e){return '0';}})()";
         web.evaluateJavascript(script, new ValueCallback<String>() {
             @Override
             public void onReceiveValue(String value) {
@@ -427,8 +422,8 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         if (web != null) {
-            // Menyimpan suntingan yang masih tertunda sebelum aplikasi ditinggalkan.
-            web.evaluateJavascript("window.dispatchEvent(new Event('pagehide'));", null);
+            // Simpan draft ke localStorage (sinkron) lalu mulai flush IndexedDB.
+            web.evaluateJavascript("window.SatuHariFlush&&window.SatuHariFlush();", null);
             web.onPause();
         }
         super.onPause();

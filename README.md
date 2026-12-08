@@ -6,6 +6,8 @@ Jurnal visual harian yang sengaja dibuat sesederhana mungkin: **satu foto, satu 
 
 - **Hari ini** — ambil foto langsung dari kamera atau pilih dari galeri, lalu tulis satu kalimat (maks. 160 karakter).
 - **Simpan otomatis** — tidak ada tombol simpan. Tekan Enter di kalimat untuk menutup keyboard.
+- **Draft aman** — ketikan yang belum sempat tersimpan dipulihkan saat aplikasi dibuka lagi.
+- **Hapus foto saja** — foto bisa dihapus tanpa menghilangkan kalimat.
 - **7 hari terakhir** — strip thumbnail untuk melihat ritme menulis.
 - **Kalender** — mosaik foto per hari, statistik bulan ini, rangkaian (streak), dan total hari. Tanggal lama bisa dibuka dan diisi.
 - **Arsip** — semua catatan, dikelompokkan per bulan, bisa dicari.
@@ -52,20 +54,25 @@ APK ada di halaman **Releases** repo ini (`Satu-Hari-<versi>.apk`). Berkas web d
 Membangun sendiri di Termux (tanpa Gradle):
 
 ```bash
-./android/build-termux.sh                       # hasil: android/build/Satu-Hari-1.0.0.apk
-VERSION_NAME=1.0.1 VERSION_CODE=2 ./android/build-termux.sh
+./android/build-termux.sh                       # hasil: android/build/Satu-Hari-1.1.0.apk
+VERSION_NAME=1.1.0 VERSION_CODE=3 ./android/build-termux.sh
 ```
 
 Butuh `openjdk-17` (atau lebih baru), `aapt2`, `apksigner`, dan `dx` dari paket Termux; `android.jar` platform 34 diunduh otomatis ke `~/build/sdk`.
 
-Build otomatis lewat GitHub Actions: `.github/workflows/android.yml` (push ke `main` atau jalankan manual), hasilnya berupa artifact `satuhari-apk`.
+Build otomatis lewat GitHub Actions: `.github/workflows/android.yml` (push ke `main` atau jalankan manual), hasilnya berupa artifact `satuhari-apk`. Isi secret berikut agar APK ditandatangani: `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`. Tanpa secret, artifact akan bernama `-unsigned.apk`.
 
-> Kunci rilis ada di `android/release.keystore` (alias `satuhari`, kata sandi `satuhari`, sama seperti repo `catatan`). Simpan kunci ini agar versi berikutnya bisa dipasang sebagai pembaruan.
+### Kunci rilis
+
+Kunci **tidak disimpan di repo**. Saat pertama kali menjalankan `build-termux.sh`, skrip membuat `android/release.keystore` + `android/keystore.properties` (keduanya diabaikan git, mode 600) dengan kata sandi acak. Cadangkan kedua berkas itu di tempat aman — tanpa keduanya kamu tidak bisa merilis pembaruan.
+
+> **Penting:** versi 1.1.0 memakai kunci baru. APK ini **tidak bisa dipasang sebagai pembaruan** di atas versi lama yang ditandatangani kunci lama. Ekspor cadangan dari aplikasi lama, uninstall, lalu pasang 1.1.0 dan impor cadangannya.
 
 ## Privasi & data
 
 - Tidak ada koneksi ke server mana pun. Tidak ada analitik, akun, atau iklan.
-- Foto asli disimpan sebagai blob JPEG (sisi terpanjang 1600 px) di IndexedDB, plus thumbnail 720 px untuk tampilan cepat.
+- Foto asli disimpan sebagai blob JPEG (sisi terpanjang 1280 px pada kualitas Biasa, 2400 px pada kualitas Tinggi) di IndexedDB, plus thumbnail 640 px di object store terpisah.
+- Di Android, backup cloud dan transfer perangkat diblokir (`allowBackup=false` + aturan ekstraksi data), jadi jurnal tidak ikut ke Google Drive.
 - Data terikat pada asal (origin) browser. Kalau membuka lewat port/IP berbeda, data akan terlihat kosong. Selalu gunakan alamat yang sama.
 - Lakukan **Pengaturan → Ekspor cadangan** secara berkala. Menghapus data situs di Chrome juga akan menghapus jurnal.
 
@@ -86,7 +93,8 @@ satu-hari/
 ## Catatan teknis
 
 - Tanpa framework dan tanpa build step; satu file JS biasa.
-- Penyimpanan: IndexedDB `satu-hari` dengan dua object store — `entries` (tanggal, kalimat, thumbnail) dan `photos` (blob asli).
+- Penyimpanan: IndexedDB `satu-hari` versi 2 dengan tiga object store — `entries` (tanggal, kalimat), `photos` (blob asli), dan `thumbs` (thumbnail). Database versi 1 dimigrasikan otomatis.
+- Impor cadangan berjalan dalam satu transaksi: kalau gagal, data lama tidak berubah. Foto/thumbnail yatim dibersihkan saat aplikasi dibuka.
 - Kamera memakai `<input type="file" accept="image/*" capture="environment">`, sehingga tetap bekerja di browser biasa maupun PWA.
 - Tanggal disimpan sebagai `YYYY-MM-DD` waktu lokal, jadi tidak bergeser zona waktu.
-- Kalau mengubah `index.html`, `style.css`, atau `app.js`, naikkan nilai `CACHE` di `sw.js` (mis. `satu-hari-v2`) agar service worker mengambil versi baru.
+- Kalau mengubah `index.html`, `style.css`, atau `app.js`, naikkan nilai `CACHE` di `sw.js` (mis. `satu-hari-v5`) agar service worker mengambil versi baru.

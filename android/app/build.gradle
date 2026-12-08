@@ -18,6 +18,13 @@ tasks.register("stageWeb", Copy) {
     into stageRoot.map { it.dir("www") }
 }
 
+// Kunci rilis tidak disimpan di repo. Isi android/keystore.properties (diabaikan git).
+def keystoreProps = new Properties()
+def keystorePropsFile = rootProject.file("keystore.properties")
+if (keystorePropsFile.exists()) {
+    keystorePropsFile.withInputStream { keystoreProps.load(it) }
+}
+
 android {
     namespace "id.satuhari.app"
     compileSdk 34
@@ -26,16 +33,18 @@ android {
         applicationId "id.satuhari.app"
         minSdk 23
         targetSdk 34
-        versionCode 2
-        versionName "1.0.1"
+        versionCode 3
+        versionName "1.1.0"
     }
 
     signingConfigs {
         release {
-            storeFile file("../release.keystore")
-            storePassword "satuhari"
-            keyAlias "satuhari"
-            keyPassword "satuhari"
+            if (keystorePropsFile.exists()) {
+                storeFile rootProject.file(keystoreProps.getProperty("storeFile", "release.keystore"))
+                storePassword keystoreProps.getProperty("storePassword")
+                keyAlias keystoreProps.getProperty("keyAlias", "satuhari")
+                keyPassword keystoreProps.getProperty("keyPassword")
+            }
         }
     }
 
@@ -43,7 +52,7 @@ android {
         release {
             minifyEnabled false
             shrinkResources false
-            signingConfig signingConfigs.release
+            if (keystorePropsFile.exists()) signingConfig signingConfigs.release
         }
     }
 
